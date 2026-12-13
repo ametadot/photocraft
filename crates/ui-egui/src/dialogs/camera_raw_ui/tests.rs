@@ -1759,3 +1759,292 @@ mod sidecar_choice_tests;
 
 #[path = "raw_ratings_tests.rs"]
 mod raw_ratings_tests;
+
+/// Raws opened together from one fresh folder under `names`, with a writer that really writes and records the
+/// path of every call. Returns the app, the folder, the raws' paths in filmstrip order and the recorded calls.
+fn raws_in_one_folder(tag: &str, names: [&str; 2]) -> (Box<PhotocraftApp>, std::path::PathBuf, Vec<String>, Written) {
+    let (mut app, dng, dir, _, written) = raw_with_sidecar(tag, None);
+    let sink = written.clone();
+    app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+        sink.lock().unwrap().push((p.to_string(), b.to_vec()));
+        std::fs::write(p, b).map_err(|e| e.to_string())
+    }));
+    let paths: Vec<String> = names.iter().map(|name| dir.join(name).to_string_lossy().into_owned()).collect();
+    for path in &paths {
+        std::fs::write(path, &dng).unwrap();
+        app.open_file(path, &dng).unwrap();
+    }
+    assert_eq!(app.raw_shelf.len(), 2);
+    (app, dir, paths, written)
+}
+
+/// Shows filmstrip raw `at` (the first one shown) and sets its contrast.
+fn edit_first_shown(app: &mut PhotocraftApp, ctx: &egui::Context, at: usize, contrast: i32) {
+    filmstrip::open_held(app, ctx, at).unwrap();
+    menu(app, ctx, "filter.cameraRaw", &json!({"ui": {"set": {"contrast": contrast}}})).unwrap().unwrap();
+}
+
+/// The contrast in the sidecar of `raw`, read again from disk; `None` when there is no sidecar.
+fn saved_contrast(raw: &str) -> Option<f32> {
+    let bytes = std::fs::read(sidecar_path(raw)).ok()?;
+    let mut back = CameraRaw::default();
+    photocraft_io::camera_raw_xmp::load(&mut back, &bytes).unwrap();
+    Some(back.contrast)
+}
+
+/// `X.NEF` and `X.ARW` share `X.xmp`: with one edited and shown at Done and the other left unchanged, the edit
+/// must be what the sidecar holds, wherever the edited raw is in the filmstrip.
+#[test]
+fn done_keeps_the_shown_edit_when_an_unchanged_raw_shares_its_sidecar() {
+    let mut failures = Vec::new();
+    for (tag, names) in [("shared-shown-nef-first", ["X.NEF", "X.ARW"]), ("shared-shown-arw-first", ["X.ARW", "X.NEF"])] {
+        let (mut app, dir, paths, written) = raws_in_one_folder(tag, names);
+        assert_eq!(sidecar_path(&paths[0]), sidecar_path(&paths[1]));
+        let ctx = app.ctx().clone();
+        let edited = names.iter().position(|n| *n == "X.NEF").unwrap();
+        edit_first_shown(&mut app, &ctx, edited, 20);
+        let reply = done(&mut app, &ctx);
+        let (saved, writes) = (saved_contrast(&paths[edited]), written.lock().unwrap().len());
+        if saved != Some(20.0) || writes != 1 || reply.is_err() {
+            failures.push(format!("{names:?}: sidecar contrast {saved:?}, wanted Some(20.0), after {writes} writes; Done replied {reply:?}"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// As above, but the edited raw was left for its unchanged sibling, which is the one shown at Done.
+#[test]
+fn done_keeps_a_left_edit_when_the_shown_unchanged_raw_shares_its_sidecar() {
+    let mut failures = Vec::new();
+    for (tag, names) in [("shared-left-nef-first", ["X.NEF", "X.ARW"]), ("shared-left-arw-first", ["X.ARW", "X.NEF"])] {
+        let (mut app, dir, paths, written) = raws_in_one_folder(tag, names);
+        let ctx = app.ctx().clone();
+        let edited = names.iter().position(|n| *n == "X.NEF").unwrap();
+        edit_first_shown(&mut app, &ctx, edited, 20);
+        filmstrip::show_raw(&mut app, &ctx, 1 - edited).unwrap();
+        assert_eq!((shown(&app).contrast, app.raw_shelf[edited].kept.as_ref().map(|(p, _)| p.contrast)), (0.0, Some(20.0)));
+        let reply = done(&mut app, &ctx);
+        let (saved, writes) = (saved_contrast(&paths[edited]), written.lock().unwrap().len());
+        if saved != Some(20.0) || writes != 1 || reply.is_err() {
+            failures.push(format!("{names:?}: sidecar contrast {saved:?}, wanted Some(20.0), after {writes} writes; Done replied {reply:?}"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Two different edits can't both be kept in one sidecar: Done must be refused before either is written.
+#[test]
+fn done_refuses_different_edits_of_raws_sharing_a_sidecar_before_writing() {
+    let mut failures = Vec::new();
+    for (tag, names) in [("shared-differ-nef-first", ["X.NEF", "X.ARW"]), ("shared-differ-arw-first", ["X.ARW", "X.NEF"])] {
+        let (mut app, dir, paths, written) = raws_in_one_folder(tag, names);
+        let ctx = app.ctx().clone();
+        let docs = app.session.documents().len();
+        edit_first_shown(&mut app, &ctx, 0, 20);
+        filmstrip::show_raw(&mut app, &ctx, 1).unwrap();
+        menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"contrast": 40}}})).unwrap().unwrap();
+        assert_eq!((shown(&app).contrast, app.raw_shelf[0].kept.as_ref().map(|(p, _)| p.contrast)), (40.0, Some(20.0)));
+        let reply = done(&mut app, &ctx);
+        let (saved, writes) = (saved_contrast(&paths[0]), written.lock().unwrap().len());
+        let stayed = app.raw.is_some() && app.session.documents().len() == docs;
+        if reply.is_ok() || writes != 0 || saved.is_some() || !stayed {
+            failures.push(format!(
+                "{names:?}: wanted a refusal and no write; got {writes} writes, sidecar contrast {saved:?}, dialog stayed {stayed}, Done replied {reply:?}"
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Positive control: distinct stems have their own sidecars, and each keeps its own edit.
+#[test]
+fn done_saves_each_edit_of_raws_with_distinct_stems() {
+    for (tag, names) in [("distinct-nef-first", ["X.NEF", "Y.ARW"]), ("distinct-arw-first", ["Y.ARW", "X.NEF"])] {
+        let (mut app, dir, paths, written) = raws_in_one_folder(tag, names);
+        let ctx = app.ctx().clone();
+        edit_first_shown(&mut app, &ctx, 0, 20);
+        filmstrip::show_raw(&mut app, &ctx, 1).unwrap();
+        menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"contrast": 40}}})).unwrap().unwrap();
+        let reply = done(&mut app, &ctx).unwrap();
+        assert_eq!(reply["done"], json!(true), "{reply}");
+        assert_eq!((saved_contrast(&paths[0]), saved_contrast(&paths[1])), (Some(20.0), Some(40.0)), "{names:?}");
+        assert_eq!(written.lock().unwrap().len(), 2, "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn done_coalesces_matching_edits_for_one_sidecar() {
+    let (mut app, dir, paths, written) = raws_in_one_folder("shared-equal", ["X.NEF", "X.ARW"]);
+    let ctx = app.ctx().clone();
+    edit_first_shown(&mut app, &ctx, 0, 20);
+    filmstrip::show_raw(&mut app, &ctx, 1).unwrap();
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"contrast": 20}}})).unwrap().unwrap();
+    assert_eq!(done(&mut app, &ctx).unwrap()["done"], json!(true));
+    assert_eq!(saved_contrast(&paths[0]), Some(20.0));
+    assert_eq!(written.lock().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn done_keeps_an_existing_shared_packet_when_the_two_edits_differ() {
+    let (mut app, dir, paths, written) = raws_in_one_folder("shared-existing", ["X.NEF", "X.ARW"]);
+    let ctx = app.ctx().clone();
+    edit_first_shown(&mut app, &ctx, 0, 20);
+    filmstrip::show_raw(&mut app, &ctx, 1).unwrap();
+    let target = sidecar_path(&paths[0]);
+    let packet = photocraft_io::camera_raw_xmp::save(&CameraRaw::default());
+    std::fs::write(&target, &packet).unwrap();
+    let before = std::fs::metadata(&target).unwrap().modified().unwrap();
+    assert!(done(&mut app, &ctx).is_err());
+    assert!(app.raw.is_some());
+    assert!(written.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(&target).unwrap(), packet.as_bytes());
+    assert_eq!(std::fs::metadata(&target).unwrap().modified().unwrap(), before);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn done_keeps_a_foreign_packet_shared_by_two_raws() {
+    let (mut app, dir, paths, written) = raws_in_one_folder("shared-foreign", ["X.NEF", "X.ARW"]);
+    let ctx = app.ctx().clone();
+    edit_first_shown(&mut app, &ctx, 0, 20);
+    filmstrip::show_raw(&mut app, &ctx, 1).unwrap();
+    let target = sidecar_path(&paths[0]);
+    let foreign = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:u="urn:external" u:keep="untouched"/></rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(&target, foreign).unwrap();
+    let before = std::fs::metadata(&target).unwrap().modified().unwrap();
+    assert!(done(&mut app, &ctx).is_err());
+    assert!(app.raw.is_some());
+    assert!(written.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(&target).unwrap(), foreign.as_slice());
+    assert_eq!(std::fs::metadata(&target).unwrap().modified().unwrap(), before);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn done_never_discards_an_auto_toned_sibling_to_save_a_manual_edit() {
+    let (mut app, dir, paths, written) = raws_in_one_folder("shared-auto", ["X.NEF", "X.ARW"]);
+    app.run("prefs.set", json!({"path": "rawDefaults.applyAutoTone", "value": true})).unwrap();
+    let ctx = app.ctx().clone();
+    edit_first_shown(&mut app, &ctx, 0, 37);
+    let sibling = filmstrip::default_settings(&app, &app.raw_shelf[1].raw);
+    assert!(!sibling.is_identity(), "this trial requires a non-default Auto result");
+    assert_ne!(sibling.contrast, 37.0);
+    assert!(done(&mut app, &ctx).is_err());
+    assert!(app.raw.is_some());
+    assert!(written.lock().unwrap().is_empty());
+    assert!(!std::path::Path::new(&sidecar_path(&paths[0])).try_exists().unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn done_keeps_matching_edits_open_when_the_shared_packet_is_foreign() {
+    let (mut app, dir, paths, written) = raws_in_one_folder("shared-equal-foreign", ["X.NEF", "X.ARW"]);
+    let ctx = app.ctx().clone();
+    edit_first_shown(&mut app, &ctx, 0, 20);
+    filmstrip::show_raw(&mut app, &ctx, 1).unwrap();
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"contrast": 20}}})).unwrap().unwrap();
+    let target = sidecar_path(&paths[0]);
+    let foreign = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:u="urn:external" u:keep="untouched"/></rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(&target, foreign).unwrap();
+    let before = std::fs::metadata(&target).unwrap().modified().unwrap();
+    assert!(done(&mut app, &ctx).is_err(), "skipped edits must remain available");
+    assert_eq!(shown(&app).contrast, 20.0);
+    assert_eq!(app.raw_shelf[0].kept.as_ref().map(|p| p.0.contrast), Some(20.0));
+    assert!(written.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(&target).unwrap(), foreign.as_slice());
+    assert_eq!(std::fs::metadata(&target).unwrap().modified().unwrap(), before);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn done_refuses_ambiguous_case_variants_before_writing() {
+    let (mut app, dir, paths, written) = raws_in_one_folder("shared-case", ["X.NEF", "x.ARW"]);
+    let ctx = app.ctx().clone();
+    edit_first_shown(&mut app, &ctx, 0, 20);
+    filmstrip::show_raw(&mut app, &ctx, 1).unwrap();
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"contrast": 40}}})).unwrap().unwrap();
+    assert!(done(&mut app, &ctx).is_err());
+    assert!(app.raw.is_some());
+    assert!(written.lock().unwrap().is_empty());
+    for path in &paths {
+        assert!(!std::path::Path::new(&sidecar_path(path)).try_exists().unwrap());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn done_retains_a_shared_edit_if_the_writer_is_missing() {
+    let (mut app, dir, paths, written) = raws_in_one_folder("shared-no-service", ["X.NEF", "X.ARW"]);
+    let ctx = app.ctx().clone();
+    edit_first_shown(&mut app, &ctx, 0, 20);
+    app.services.write = None;
+    assert!(done(&mut app, &ctx).is_err());
+    assert_eq!(shown(&app).contrast, 20.0);
+    assert!(written.lock().unwrap().is_empty());
+    assert!(!std::path::Path::new(&sidecar_path(&paths[0])).try_exists().unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn done_refuses_different_spellings_of_a_shared_destination_before_the_first_write() {
+    for (tag, names) in [("shared-dot-a", ["X.NEF", "./X.ARW"]), ("shared-dot-b", ["./X.ARW", "X.NEF"])] {
+        let (mut app, dir, paths, written) = raws_in_one_folder(tag, names);
+        let ctx = app.ctx().clone();
+        let a = sidecar_path(&paths[0]);
+        let b = sidecar_path(&paths[1]);
+        assert_ne!(a, b);
+        assert_eq!(std::path::Path::new(&a), std::path::Path::new(&b));
+        edit_first_shown(&mut app, &ctx, 0, 20);
+        filmstrip::show_raw(&mut app, &ctx, 1).unwrap();
+        menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui":{"set":{"contrast":33}}})).unwrap().unwrap();
+        assert!(done(&mut app, &ctx).is_err());
+        assert!(app.raw.is_some());
+        assert_eq!(app.raw_shelf.len(), 2);
+        assert!(written.lock().unwrap().is_empty());
+        assert!(!std::path::Path::new(&a).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn done_keeps_matching_edits_open_when_the_shared_packet_retains_the_toolkit_but_has_external_metadata() {
+    let (mut app, dir, paths, written) = raws_in_one_folder("shared-toolkit-extra", ["X.NEF", "X.ARW"]);
+    let ctx = app.ctx().clone();
+    edit_first_shown(&mut app, &ctx, 0, 20);
+    filmstrip::show_raw(&mut app, &ctx, 1).unwrap();
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"contrast": 20}}})).unwrap().unwrap();
+    let target = sidecar_path(&paths[0]);
+    let foreign = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="PhotoCraft"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:u="urn:external" u:keep="untouched"/></rdf:RDF></x:xmpmeta>"#;
+    assert!(photocraft_io::camera_raw_xmp::is_photocraft_xmp(foreign));
+    std::fs::write(&target, foreign).unwrap();
+    let before = std::fs::metadata(&target).unwrap().modified().unwrap();
+    assert!(done(&mut app, &ctx).is_err(), "skipped edits must remain available");
+    assert_eq!(shown(&app).contrast, 20.0);
+    assert_eq!(app.raw_shelf[0].kept.as_ref().map(|p| p.0.contrast), Some(20.0));
+    assert!(written.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(&target).unwrap(), foreign.as_slice());
+    assert_eq!(std::fs::metadata(&target).unwrap().modified().unwrap(), before);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn done_saves_matching_edits_once_over_a_reproducible_shared_packet() {
+    let (mut app, dir, paths, written) = raws_in_one_folder("shared-reproducible", ["X.NEF", "X.ARW"]);
+    let target = sidecar_path(&paths[0]);
+    let packet = photocraft_io::camera_raw_xmp::save(&CameraRaw::default());
+    std::fs::write(&target, packet).unwrap();
+    let ctx = app.ctx().clone();
+    edit_first_shown(&mut app, &ctx, 0, 20);
+    filmstrip::show_raw(&mut app, &ctx, 1).unwrap();
+    menu(&mut app, &ctx, "filter.cameraRaw", &json!({"ui": {"set": {"contrast": 20}}})).unwrap().unwrap();
+    assert_eq!(done(&mut app, &ctx).unwrap()["done"], json!(true));
+    assert_eq!(saved_contrast(&paths[0]), Some(20.0));
+    assert_eq!(written.lock().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}

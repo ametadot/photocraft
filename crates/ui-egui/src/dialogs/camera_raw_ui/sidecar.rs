@@ -11,7 +11,7 @@ pub fn sidecar_path(path: &str) -> String {
 
 /// A DNG carries its settings inside the file in Camera Raw; a sidecar is read for one too,
 /// but never written beside it.
-fn is_dng(path: &str) -> bool {
+pub(super) fn is_dng(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("dng"))
 }
 

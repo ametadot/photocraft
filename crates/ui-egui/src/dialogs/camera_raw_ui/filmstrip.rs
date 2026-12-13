@@ -454,6 +454,89 @@ fn close_raws(app: &mut PhotocraftApp, ids: &[photocraft_doc::DocId]) {
     app.sync_views();
 }
 
+/// A shared existing target is eligible only for a single identical output
+/// and only if the ordinary writer recognizes it. No unreadable target is fresh.
+#[cfg(not(target_arch = "wasm32"))]
+fn shareable_sidecar(target: &str, same: bool) -> bool {
+    match std::fs::symlink_metadata(target) {
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        Ok(meta) => {
+            if !same || !meta.is_file() {
+                return false;
+            }
+            // A toolkit marker can survive another application's metadata edit.
+            // Only admit shared packets whose entire content we can reproduce.
+            let Some(bytes) = super::sidecar::read_bounded(target) else { return false };
+            let mut original = CameraRaw::default();
+            let Ok(report) = photocraft_io::camera_raw_xmp::load(&mut original, &bytes) else { return false };
+            photocraft_io::camera_raw_xmp::save_sidecar(&original, report.crop, &report.marks).as_bytes() == bytes.as_slice()
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn shareable_sidecar(_: &str, _: bool) -> bool {
+    false
+}
+
+/// On Windows and macOS consider alternate casing or separators a potential alias.
+/// Distinct spellings are never combined, even on case-sensitive volumes.
+fn sidecar_key(path: &str) -> String {
+    // Normalize redundant separators and current-directory components
+    // only for collision detection. Never change the path sent to the writer.
+    // Keep parent components because a symlink can change what they mean.
+    let key: std::path::PathBuf = std::path::Path::new(path).components().filter(|component| !matches!(component, std::path::Component::CurDir)).collect();
+    let path = key.to_str().unwrap_or(path);
+    if cfg!(windows) {
+        path.replace('\\', "/").to_lowercase()
+    } else if cfg!(target_os = "macos") {
+        path.to_lowercase()
+    } else {
+        path.to_owned()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DoneWriter {
+    Single,
+    Shared,
+    Coalesced,
+}
+
+/// A default sibling must not reset a fresh sidecar just written by another raw.
+/// Compare the complete output including crop and marks. An existing packet
+/// makes a reset meaningful, so refuse conflicting versions before any write.
+fn done_writers(raws: &[(RawOpen, CameraRaw)]) -> Result<Vec<DoneWriter>, String> {
+    let mut owners = std::collections::BTreeMap::<String, usize>::new();
+    let mut write = vec![DoneWriter::Single; raws.len()];
+    for (index, (raw, settings)) in raws.iter().enumerate() {
+        let Some(path) = raw.path.as_deref().filter(|p| !super::sidecar::is_dng(p)) else { continue };
+        let target = super::sidecar::sidecar_path(path);
+        let owner = owners.entry(sidecar_key(&target)).or_insert(index);
+        if *owner == index {
+            continue;
+        }
+        let Some((other, previous)) = raws.get(*owner) else { return Err(target) };
+        // A failed trash operation can also lead to a write in the second pass.
+        if raw.trash || other.trash || other.path.as_deref().map(super::sidecar::sidecar_path).as_ref() != Some(&target) {
+            return Err(target);
+        }
+        let same = photocraft_io::camera_raw_xmp::save_sidecar(settings, raw.crop, &raw.marks)
+            == photocraft_io::camera_raw_xmp::save_sidecar(previous, other.crop, &other.marks);
+        let empty = settings.is_identity() && raw.marks.is_empty() && raw.crop.is_none();
+        let prior_empty = previous.is_identity() && other.marks.is_empty() && other.crop.is_none();
+        if (!same && empty == prior_empty) || !shareable_sidecar(&target, same) {
+            return Err(target);
+        }
+        let skip = if !same && prior_empty { std::mem::replace(owner, index) } else { index };
+        let Some(flag) = write.get_mut(skip) else { return Err(target) };
+        *flag = DoneWriter::Coalesced;
+        let Some(chosen) = write.get_mut(*owner) else { return Err(target) };
+        *chosen = DoneWriter::Shared;
+    }
+    Ok(write)
+}
+
 /// Done: saves each raw's settings, rating and label to its sidecar, as Camera Raw's Done does,
 /// opens none of them (they close again) and moves the raws marked for deletion to the system's
 /// trash. `settings` are the shown raw's.
@@ -470,7 +553,38 @@ pub(super) fn done(app: &mut PhotocraftApp, settings: &CameraRaw) -> Value {
         raws.push((held_raw, p));
     }
     // A raw marked for deletion keeps no sidecar: it goes to the trash once the others are saved.
-    let stored: Vec<Stored> = raws.iter().filter(|(raw, _)| !raw.trash).map(|(raw, p)| super::sidecar::store_sidecar(app, raw, p)).collect();
+    let writers = if app.automation_input || app.session.authorize.is_some() || app.session.prefs().raw_defaults.ignore_xmp_sidecars {
+        vec![DoneWriter::Single; raws.len()]
+    } else {
+        match done_writers(&raws) {
+            Ok(writers) => writers,
+            Err(target) => {
+                let name = crate::file_open::display_name(&target);
+                let message = crate::i18n::fmt(
+                    tl!("Several raws share {name}. No settings were written. Give the files distinct names before saving different edits."),
+                    &[("name", &name)],
+                );
+                app.ui.status = message.clone();
+                app.ui.status_error = true;
+                crate::notices::error(app, message);
+                return json!({"done": false, "saved": []});
+            }
+        }
+    };
+    let mut stored = Vec::new();
+    for ((raw, params), writer) in raws.iter().zip(writers) {
+        if raw.trash || writer == DoneWriter::Coalesced {
+            continue;
+        }
+        let result = super::sidecar::store_sidecar(app, raw, params);
+        // The writer can still skip a target after preflight. Keep all its siblings open.
+        if writer == DoneWriter::Shared && result == Stored::Skipped {
+            crate::notices::error(app, tl!("Could not save settings shared by several raws").to_string());
+            stored.push(Stored::Failed);
+        } else {
+            stored.push(result);
+        }
+    }
     let saved: Vec<&String> = stored.iter().filter_map(|s| if let Stored::Written(name) = s { Some(name) } else { None }).collect();
     // A failed write (already in a notice) keeps the dialog and every raw open, so no edit is lost.
     if stored.contains(&Stored::Failed) {
