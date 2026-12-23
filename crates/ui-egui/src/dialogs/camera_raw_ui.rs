@@ -835,7 +835,7 @@ fn finish(app: &mut PhotocraftApp, result: &RawDevelopResult) -> Result<Value, S
             // Apply Previous Settings, in this window and the next, gives a raw the settings of the raw
             // shown at a Done, or at an Open once that raw has opened (`open_all`).
             if result.finish == RawFinish::Done {
-                let reply = filmstrip::done(app, settings, &raw, &original);
+                let reply = filmstrip::done(app, settings, &raw, &original, &result.selected);
                 // Keep the workspace and every raw open when Done cannot save the edits.
                 if reply.get("done").and_then(Value::as_bool) == Some(false) {
                     return Err(app.ui.status.clone());
@@ -906,3 +906,7 @@ mod apply_previous_tests;
 
 #[cfg(test)]
 mod save_images_tests;
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod contract_tests;

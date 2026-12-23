@@ -231,6 +231,18 @@ pub fn recover_raw(raw: &str, backups: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether [`update`] left a record for a sidecar of `raw` (the one it has, or its usual names) that nothing has
+/// settled yet. Changes nothing.
+pub fn pending_raw(raw: &str, backups: &Path) -> io::Result<bool> {
+    let (dir, names) = names(raw);
+    for path in find(raw)?.into_iter().chain(names.map(|name| format!("{dir}{name}"))) {
+        if Destination::new(Path::new(&path), backups).backup.try_exists()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Settles the pending write recorded for the locked sidecar, if any. The caller holds the claim.
 fn reconcile(file: &mut File, destination: &Destination) -> io::Result<()> {
     let backup = &destination.backup;

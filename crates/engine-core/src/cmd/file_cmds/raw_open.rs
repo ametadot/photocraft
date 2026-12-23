@@ -14,9 +14,8 @@ type Prior = (CameraRaw, Option<photocraft_io::camera_raw_xmp::Crop>);
 fn prior_settings(path: Option<&str>) -> Result<Option<Prior>> {
     use std::io::Read;
     let Some(path) = path else { return Ok(None) };
-    let sidecar = match path.rsplit_once('.') {
-        Some((stem, ext)) if !ext.contains(['/', '\\']) => format!("{stem}.xmp"),
-        _ => format!("{path}.xmp"),
+    let Some(sidecar) = photocraft_io::xmp_sidecar::find(path).map_err(|error| EngineError::Other(format!("{path}: {error}")))? else {
+        return Ok(None);
     };
     let meta = match std::fs::metadata(&sidecar) {
         Ok(meta) => meta,
