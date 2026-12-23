@@ -57,6 +57,7 @@ mod save_images;
 mod sidecar;
 
 pub use filmstrip::HeldRaw;
+pub(crate) use filmstrip::{AfterOpen, show_carried};
 pub use menu::menu;
 pub use open::{
     REDEVELOP_JOB, RawOpen, Redevelop, on_redevelop_event, open, open_smart_filter, opened_without_dialog, queue_open_dialog, wants_open_dialog,
@@ -704,6 +705,8 @@ pub(crate) fn describe(app: &PhotocraftApp) -> Value {
         "detailError": detail.error,
         "scope": scope,
         "hasScopeSelection": source.selection.is_some(),
+        "openedStillMarked": filmstrip::carried(app).iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+        "openedStillMarkedPhotos": filmstrip::carried(app).iter().map(|m| json!({"docId": m.document.0, "name": m.name, "path": m.path})).collect::<Vec<_>>(),
     });
     drop(detail);
     // The vectorscope's counts for the Before/region pair; the workspace's own fields carry the pointer readout and the samplers' readouts.
@@ -741,7 +744,14 @@ pub(crate) fn take_with(app: &mut PhotocraftApp, ctx: &egui::Context) -> Option<
         && let Err(e) = filmstrip::open_held(app, ctx, 0)
     {
         // The document stays open, developed with the defaults.
-        app.raw_shelf.remove(0);
+        let held = app.raw_shelf.remove(0);
+        if held.raw.trash {
+            filmstrip::report_dropped_marks(app, vec![held.raw.clone()]);
+        }
+        // No dialog is left to list the marks of a failed Open: their files stay.
+        if app.raw_shelf.is_empty() {
+            filmstrip::drop_marks(app);
+        }
         app.ui.status = e;
         app.ui.status_error = true;
     }

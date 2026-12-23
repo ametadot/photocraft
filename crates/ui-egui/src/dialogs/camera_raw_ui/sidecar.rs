@@ -93,6 +93,31 @@ pub(super) fn file_mark(_: &str) -> Option<FileMark> {
     None
 }
 
+/// The identity of the file `path` leads to, links followed: what tells whether another name is for the same file.
+pub(super) fn identity_at(path: &str) -> Option<FileMark> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return FileMark::of_path(std::path::Path::new(path)).ok();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Whether the two are one file on disk, whatever its length and times say: by the volume and the file's number there,
+/// or the device and inode. `None` where the system gives no such number for both.
+pub(super) fn same_physical(a: &FileMark, b: &FileMark) -> Option<bool> {
+    #[cfg(windows)]
+    return a.windows_file_id.zip(b.windows_file_id).map(|(a, b)| a == b);
+    #[cfg(unix)]
+    return Some((a.dev, a.ino) == (b.dev, b.ino));
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (a, b);
+        None
+    }
+}
+
 /// A write that was started and could not be verified: what the file would hold, and what would then have been saved.
 #[derive(Debug)]
 pub(super) struct Unconfirmed {
