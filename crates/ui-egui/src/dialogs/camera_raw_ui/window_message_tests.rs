@@ -98,3 +98,31 @@ fn a_message_waits_for_the_preview_that_hides_it() {
     h.run_steps(15);
     assert!(!shows(&h, "Look.xmp"), "and goes after a while");
 }
+
+/// A save that can't start, here with every background job taken, says so once, and another save can start after it.
+#[test]
+fn a_save_that_cannot_start_says_so_once_and_ends() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let folder = tempfile::tempdir().unwrap();
+    let mut h = window(Vec::new(), |_, _| Ok(()));
+    ask(&mut h, json!({"set": {"saveImages": true}}));
+    ask(&mut h, json!({"set": {"saveOptions": {"destination": "newLocation", "folder": folder.path(), "format": "png"}}}));
+    let release = Arc::new(AtomicBool::new(false));
+    h.state_mut().background_jobs = true;
+    for _ in 0..16 {
+        let release = release.clone();
+        let work = move |_: &photocraft_engine::jobs::JobCtx| {
+            while !release.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(())
+        };
+        h.state_mut().session.start_job("test", json!({}), "Busy", false, work, |_, ()| Ok(Value::Null)).unwrap();
+    }
+    let said = ask(&mut h, json!({"set": {"saveImagesSave": true}}));
+    release.store(true, Ordering::Relaxed);
+    assert!(shows(&h, "Save Images failed"), "{}", h.state().ui.status);
+    assert_eq!(said.iter().filter(|text| text.contains("background jobs")).count(), 1, "{said:?}");
+    assert!(describe(h.state())["saveImages"]["progress"].is_null(), "no save is running");
+    assert!(folder.path().read_dir().unwrap().next().is_none(), "nothing was written");
+}

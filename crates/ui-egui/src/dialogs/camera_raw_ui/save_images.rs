@@ -146,12 +146,12 @@ pub(super) fn inputs(app: &PhotocraftApp, raws: &[usize]) -> Vec<RawSaveInput> {
 }
 
 /// Starts saving raws `raws` with `options`: in the background where the app has workers, else at once. A refusal
-/// (an automation policy, an option PhotoCraft can't honour) ends the save in the workspace and is the error.
+/// (an automation policy, an option PhotoCraft can't honour, no free background job) ends the save in the workspace and
+/// is the error, which the caller tells.
 pub(super) fn start(app: &mut PhotocraftApp, raws: &[usize], options: SaveImagesOptions) -> Result<Value, String> {
     let checked = authorize(app).and_then(|()| raw_save_problem(&options).map_or(Ok(()), Err));
     if let Err(error) = checked {
-        end(app, Label::from(crate::i18n::fmt(tl!("Save Images failed: {error}"), &[("error", &error)])));
-        return Err(error);
+        return Err(refused(app, &error));
     }
     if app.raw_save.is_some() {
         return Err(tl!("A Save Images is still running").to_string());
@@ -166,7 +166,8 @@ pub(super) fn start(app: &mut PhotocraftApp, raws: &[usize], options: SaveImages
     }
     let label = crate::i18n::fmt(tl!("Saving {count} images"), &[("count", &count.to_string())]);
     let work = move |ctx: &JobCtx| Ok(save_raw_images(&prefs, &inputs, &options, ctx));
-    match app.session.start_job(RAW_SAVE_IMAGES, json!({}), &label, false, work, |_, report| Ok(report)).map_err(|e| e.to_string())? {
+    let started = app.session.start_job(RAW_SAVE_IMAGES, json!({}), &label, false, work, |_, report| Ok(report));
+    match started.map_err(|e| refused(app, &e.to_string()))? {
         Started::Job(job) => {
             app.raw_save = Some(RawSave { job, count });
             Ok(json!({"job": job.0, "pending": true}))
@@ -176,6 +177,14 @@ pub(super) fn start(app: &mut PhotocraftApp, raws: &[usize], options: SaveImages
             Ok(report)
         }
     }
+}
+
+/// Ends a save that did not start, which the workspace shows as running since it was asked for: the message that says why.
+fn refused(app: &mut PhotocraftApp, error: &str) -> String {
+    if let Some(hosted) = hosted_mut(app) {
+        hosted.workspace_mut().set_save_progress(None);
+    }
+    crate::i18n::fmt(tl!("Save Images failed: {error}"), &[("error", error)])
 }
 
 /// Shows how far the running save has got in the workspace.
